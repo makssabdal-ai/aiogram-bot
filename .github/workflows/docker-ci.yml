@@ -82,6 +82,9 @@ jobs:
         run: |
           docker compose up -d --wait postgres
           docker compose ps
+          version=$(docker compose exec -T postgres psql -U bot_ci -d bot_ci -Atc 'SHOW server_version;')
+          echo "PostgreSQL server: $version"
+          case "$version" in 18.*) ;; *) exit 1 ;; esac
       - name: Syntax, unit and PostgreSQL integration tests
         run: docker compose run --rm --no-deps tests
       - name: Remove isolated CI containers
@@ -117,6 +120,9 @@ jobs:
         run: |
           docker compose up -d --wait postgres
           docker compose ps
+          version=$(docker compose exec -T postgres psql -U bot_ci -d bot_ci -Atc 'SHOW server_version;')
+          echo "PostgreSQL server: $version"
+          case "$version" in 18.*) ;; *) exit 1 ;; esac
       - name: Launch Telegram and VK containers
         run: docker compose up -d --no-deps telegram vk
       - name: Wait for startup and verify exit codes
