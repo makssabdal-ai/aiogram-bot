@@ -2,7 +2,7 @@
 
 ## Назначение и стек
 
-Боты кондитерской для Telegram и VK: каталог тортов, работы, отзывы и оформление заказов.
+Боты кондитера для Telegram и VK: каталог тортов, работы, отзывы и оформление заказов.
 Оба бота используют одну PostgreSQL-базу; уведомления о заказах поступают в Telegram.
 Стек: Python, asyncio, aiogram 3, aiogram_calendar, aiohttp, asyncpg, python-dotenv.
 Версии зависимостей закреплены в [requirements.txt](requirements.txt).
