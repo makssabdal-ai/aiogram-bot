@@ -1,10 +1,110 @@
 # Боты кондитера: Telegram и VK
 
 Каталог тортов, фотографии и видео работ, отзывы, согласие на обработку данных и форма заказа.
-Telegram и VK запускаются отдельными Python-процессами и используют общую PostgreSQL-базу.
+Telegram и VK используют общую PostgreSQL-базу. В ветке docker-practice основной способ проверки — контейнеризация через Docker Compose; для реальной работы с клиентами сохранён отдельный ручной способ запуска.
 Заказы с обеих платформ отправляются администраторам в Telegram.
 
-## Требования
+## Основной вариант — Docker Desktop и Docker Compose
+
+[Ветка docker-practice](https://github.com/makssabdal-ai/aiogram-bot/tree/docker-practice) содержит [Dockerfile](Dockerfile) на Python 3.12 и [compose.ci.yml](compose.ci.yml) с отдельной PostgreSQL 18 Alpine, тестами и двумя точками входа ботов. Python и PostgreSQL не требуется устанавливать на Windows для контейнерной проверки: достаточно работающего Docker Desktop с Linux-контейнерами и Docker Compose; вручную запускать WSL не нужно.
+
+**Это изолированный тестовый запуск (staging), а не круглосуточное рабочее развёртывание ботов.** Реальные Telegram/VK-токены и рабочий .env для проверки не нужны. Временная тестовая база bot_ci создаётся отдельно в контейнере PostgreSQL 18, её данные хранятся в tmpfs /var/lib/postgresql (PGDATA /var/lib/postgresql/18/docker), порты не публикуются, сеть internal. Рабочая БД bot_cake не подключается и не мигрируется.
+
+### 1. Подготовка
+
+Запустите Docker Desktop и откройте PowerShell в корне проекта на ветке docker-practice. При необходимости скачайте эту ветку отдельно:
+
+```powershell
+git clone --branch docker-practice https://github.com/makssabdal-ai/aiogram-bot.git
+Set-Location .\aiogram-bot
+```
+
+Проверьте доступность движка Docker и Compose:
+
+```powershell
+docker version
+docker compose version
+```
+
+### 2. Получить образ приложения (один из вариантов)
+
+**Сборка локально** из Dockerfile (требуется доступ к реестру базового образа и зависимостям):
+
+```powershell
+docker build -t practice-aiogram-bot:demo .
+$env:BOT_IMAGE = 'practice-aiogram-bot:demo'
+```
+
+**Готовый проверенный артефакт вместо сборки.** В успешном [GitHub Actions — CI/CD Docker, запуск №3](https://github.com/makssabdal-ai/aiogram-bot/actions/runs/51925412269) образ коммита 238d6aeb7ddc614c14bb52ce8b05cac760b19287 собран один раз, проверен тестами и использован при развёртывании. В разделе Artifacts скачайте aiogram-docker-238d6aeb7ddc614c14bb52ce8b05cac760b19287, распакуйте ZIP и проверьте контрольную сумму файла bot-image.tar.gz. Артефакты хранятся семь дней; если срок истёк, используйте локальную сборку или новый успешный прогон.
+
+Пример для артефакта именно запуска №3 (замените путь на папку с распакованным архивом):
+
+```powershell
+$artifact = 'C:\path\to\unpacked-artifact'
+$actual = (Get-FileHash "$artifact\bot-image.tar.gz" -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actual -ne '3cdf6a43306bbefe1a087bfd01e98a7710897bf4978794133de8ecfead072d15') {
+    throw 'Контрольная сумма образа не совпала'
+}
+docker load -i "$artifact\bot-image.tar.gz"
+$env:BOT_IMAGE = 'practice-aiogram-bot:sha-238d6aeb7ddc614c14bb52ce8b05cac760b19287'
+if ((docker image inspect --format '{{.Id}}' $env:BOT_IMAGE).Trim() -ne (Get-Content "$artifact\image-id.txt").Trim()) {
+    throw 'Идентификатор Docker-образа не совпал'
+}
+```
+
+Если на компьютере уже загружен образ предыдущего успешного запуска d728a97cee9e12a5f7d50defe86384eb7de9566d, его также можно использовать для локальной проверки той же версии исходного кода приложения с текущей конфигурацией PostgreSQL 18:
+
+```powershell
+$env:BOT_IMAGE = 'practice-aiogram-bot:sha-d728a97cee9e12a5f7d50defe86384eb7de9566d'
+```
+
+Это старый образ приложения, а не новый артефакт запуска №3 (у него другой идентификатор и метка ревизии). Текущий compose.ci.yml определяет версию отдельного контейнера PostgreSQL. Выбирайте только один из перечисленных вариантов образа.
+
+### 3. Запустить PostgreSQL 18 и выполнить проверки
+
+Используйте отдельное имя Compose-проекта practice-demo, чтобы не затронуть другие контейнеры. Если это имя уже используется другим проектом, выберите другое и одинаково замените его во всех командах ниже. При первом запуске Docker загрузит postgres:18-alpine, если этого образа ещё нет.
+
+```powershell
+docker compose -f compose.ci.yml -p practice-demo up -d --wait postgres
+docker compose -f compose.ci.yml -p practice-demo ps
+docker compose -f compose.ci.yml -p practice-demo exec -T postgres psql -U bot_ci -d bot_ci -Atc 'SHOW server_version;'
+docker compose -f compose.ci.yml -p practice-demo run --rm --no-deps tests
+```
+
+Ожидается статус PostgreSQL healthy и версия 18.x; в успешном CI №3 подтверждена версия 18.7. Контейнер tests проверяет синтаксис Python, модульные и интеграционные тесты. В запуске №3 успешно выполнены все 19 тестов.
+
+### 4. Проверить автоматический запуск Telegram и VK
+
+```powershell
+docker compose -f compose.ci.yml -p practice-demo up -d --no-deps telegram vk
+docker compose -f compose.ci.yml -p practice-demo wait telegram vk
+docker compose -f compose.ci.yml -p practice-demo logs --no-color telegram vk
+docker compose -f compose.ci.yml -p practice-demo ps -a
+foreach ($service in 'telegram','vk') {
+    $id = docker compose -f compose.ci.yml -p practice-demo ps -a -q $service
+    docker inspect --format '{{.Name}} exit={{.State.ExitCode}}' $id
+}
+```
+
+Compose запускает python main.py --check и python main_vk.py --check: подключается к тестовой PostgreSQL, инициализирует таблицы и компоненты ботов, но не обращается к внешним Telegram/VK API. В журналах должны быть сообщения Telegram startup successful и VK startup successful; оба контейнера должны завершиться с кодом 0 (Exited (0)). Это подтверждает успешную проверку старта, но не получение ответов от реальных ботов: для ручной проверки общения с клиентом используйте рабочий способ ниже.
+
+### 5. Остановить и удалить только тестовое окружение
+
+```powershell
+docker compose -f compose.ci.yml -p practice-demo down --volumes
+```
+
+Команда удаляет только временные контейнеры и сеть Compose-проекта practice-demo вместе с его тестовыми данными, а не другие Docker-проекты и не рабочую PostgreSQL на компьютере. Если нужно сохранить список завершившихся контейнеров для демонстрации, сначала остановите только тестовую БД командой docker compose -f compose.ci.yml -p practice-demo stop postgres, а после проверки выполните down --volumes.
+
+### 6. CI/CD
+
+GitHub Actions автоматически собирает образ, тестирует его в контейнерах и запускает проверку двух ботов через Compose на GitHub-hosted Runner. [Успешный запуск №3 с PostgreSQL 18](https://github.com/makssabdal-ai/aiogram-bot/actions/runs/51925412269): Build, CI и CD завершились успешно. Подробности — [CI/CD, Runner и Docker](docs/ci-cd.md).
+
+## Альтернатива — ручной рабочий запуск Telegram и VK
+
+Этот способ используется для общения с реальными клиентами через API Telegram/VK и сохранения данных в рабочей PostgreSQL. Для постоянного рабочего запуска в Docker нужна отдельная Compose-конфигурация с сетевым доступом, постоянным хранилищем/рабочей БД и защищёнными секретами. Существующий compose.ci.yml этого не делает.
+
+### Требования
 
 - Python: локально проверено на **3.14.3** (Windows) и **3.12** (Windows); в GitHub Actions — **3.12** (Ubuntu). Минимальная поддерживаемая версия отдельно не определялась.
 - PostgreSQL: локальная работа и миграция проверены на **18**; интеграционные тесты и запуск в GitHub Actions — на **18** (Docker Compose, postgres:18-alpine).
@@ -18,7 +118,7 @@ Telegram и VK запускаются отдельными Python-процесс
 Медиа отправляются по идентификаторам платформ; каталог `files/` содержит исходные материалы, но не загружается автоматически.
 Входящий HTTP-порт для ботов не требуется: используются polling и Long Poll, а не webhook.
 
-## Установка
+### Установка Python
 
 Откройте PowerShell в корне проекта:
 
@@ -29,7 +129,7 @@ python -m venv .venv
 
 Создавайте окружение только при первоначальной установке. Для Linux соответствующий интерпретатор — `.venv/bin/python`; команды приложения те же. Автоматические тесты и изолированный запуск обеих точек входа проверены на Ubuntu в GitHub Actions.
 
-## Настройка .env
+### Настройка .env
 
 При первой установке скопируйте [.env.example](.env.example) в `.env` и заполните его. Существующий `.env` не нужно заменять.
 Файл должен быть сохранён в UTF-8 **без BOM**; `.env` исключён из Git.
@@ -53,7 +153,7 @@ python -m venv .venv
 Telegram загружает `.env`, не перекрывая переменные процесса. VK загружает его с `override=True`.
 Администратор должен предварительно открыть Telegram-бота и нажать «Старт», чтобы бот мог писать ему.
 
-## Запуск Telegram отдельно
+### Запуск Telegram отдельно
 
 1. Запустите PostgreSQL и проверьте `DATABASE_URL`.
 2. Заполните `BOT_TOKEN` и `ADMIN_IDS`.
@@ -67,7 +167,7 @@ Telegram загружает `.env`, не перекрывая переменны
 Откройте бота в Telegram и отправьте `/start`. Процесс должен оставаться работающим.
 Сообщение о запуске polling выводится до первой проверки API; проверьте отсутствие последующих ошибок.
 
-## Запуск VK отдельно
+### Запуск VK отдельно
 
 1. Запустите PostgreSQL.
 2. Заполните `VK_GROUP_TOKEN`, `VK_GROUP_ID`, `DATABASE_URL`, `BOT_TOKEN`, `ADMIN_IDS`.
@@ -120,7 +220,7 @@ Telegram загружает `.env`, не перекрывая переменны
 Клиент проверяет наличие отправленных вложений через `messages.getById`: VK может принять текст, но отбросить фото.
 Страница работ продвигается только после подтверждения вложений; при ошибке кнопка повторяет ту же страницу.
 
-## Проверки
+## Проверки без Docker (для разработки)
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
@@ -142,8 +242,3 @@ Telegram загружает `.env`, не перекрывая переменны
 - Наличие строк в БД не подтверждает работоспособность отправки вложений: проверьте каталог, работы, отзывы и тестовый заказ в интерфейсе каждого бота.
 
 Инструкции для разработки: [AGENTS.md](AGENTS.md). Документ согласия: [docs/personal_data_consent.md](docs/personal_data_consent.md).
-
-
-## CI/CD
-
-Ветка docker-practice: сборка Docker-образа, автоматические проверки и изолированный запуск обоих приложений через Docker Compose на GitHub-hosted Runner. [CI/CD, Runner и Docker](docs/ci-cd.md).
