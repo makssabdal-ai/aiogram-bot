@@ -1,29 +1,13 @@
+import argparse
 import asyncio
 from os import getenv
-import sys
 
 from dotenv import load_dotenv
 
 from database.db import Database
+from utils.ci import check_database_url
 from vk_bot.bot import VKCakeBot
 from vk_bot.client import VKApiError, VKClient
-
-
-load_dotenv(override=True)
-
-VK_GROUP_TOKEN = getenv("VK_GROUP_TOKEN")
-VK_GROUP_ID = getenv("VK_GROUP_ID")
-DATABASE_URL = getenv("DATABASE_URL")
-BOT_TOKEN = getenv("BOT_TOKEN") or getenv("BOT_TOKEN ")
-ADMIN_IDS = getenv("ADMIN_IDS") or getenv("ADMIN_IDS ")
-
-if not VK_GROUP_TOKEN or not VK_GROUP_ID or not DATABASE_URL:
-    print("Критическая ошибка: VK_GROUP_TOKEN, VK_GROUP_ID или DATABASE_URL не найдены в .env")
-    sys.exit(1)
-
-if not BOT_TOKEN or not ADMIN_IDS:
-    print("Критическая ошибка: BOT_TOKEN или ADMIN_IDS не найдены. VK-бот не сможет отправлять заказы администраторам в Telegram.")
-    sys.exit(1)
 
 
 def parse_group_id(value: str) -> int:
@@ -38,23 +22,44 @@ def parse_group_id(value: str) -> int:
     raise ValueError("VK_GROUP_ID должен быть числом, club123456 или ссылкой вида https://vk.com/club123456")
 
 
-async def main():
+async def main(check: bool = False):
+    if check:
+        # Never use the production .env or contact VK in a smoke launch.
+        group_id = 1
+        group_token = "ci-test-only"
+        database_url = check_database_url()
+    else:
+        load_dotenv(override=True)
+        group_token = getenv("VK_GROUP_TOKEN")
+        group_value = getenv("VK_GROUP_ID")
+        database_url = getenv("DATABASE_URL")
+        token = getenv("BOT_TOKEN") or getenv("BOT_TOKEN ")
+        admin_ids = getenv("ADMIN_IDS") or getenv("ADMIN_IDS ")
+        if not group_token or not group_value or not database_url:
+            raise SystemExit("Критическая ошибка: VK_GROUP_TOKEN, VK_GROUP_ID или DATABASE_URL не найдены в .env")
+        if not token or not admin_ids:
+            raise SystemExit("Критическая ошибка: BOT_TOKEN или ADMIN_IDS не найдены. VK-бот не сможет отправлять заказы администраторам в Telegram.")
+        try:
+            group_id = parse_group_id(group_value)
+        except ValueError as exc:
+            raise SystemExit(f"Критическая ошибка: {exc}") from exc
+
+    db = Database(database_url)
+    client = VKClient(token=group_token, group_id=group_id)
     try:
-        group_id = parse_group_id(VK_GROUP_ID)
-    except ValueError as exc:
-        print(f"Критическая ошибка: {exc}")
-        sys.exit(1)
+        print("[VK DB] Подключение к базе данных...")
+        await db.connect()
+        await db.init_tables()
+        bot = VKCakeBot(client=client, db=db)
 
-    db = Database(DATABASE_URL)
-    print("[VK DB] Подключение к базе данных...")
-    await db.connect()
-    await db.init_tables()
+        if check:
+            if bot.db is not db or bot.client is not client:
+                raise RuntimeError("VK application initialization failed")
+            print("[CHECK] VK: PostgreSQL ready, client and state initialized.")
+            print("[CHECK] VK startup successful (no external API calls).")
+            return
 
-    client = VKClient(token=VK_GROUP_TOKEN, group_id=group_id)
-    bot = VKCakeBot(client=client, db=db)
-
-    print("[VK] Запуск VK-бота в режиме Long Poll...")
-    try:
+        print("[VK] Запуск VK-бота в режиме Long Poll...")
         async with client:
             while True:
                 updates = await client.poll()
@@ -68,10 +73,12 @@ async def main():
         print("Проверьте, что VK_GROUP_TOKEN - это токен сообщества с доступом к сообщениям.")
         print("В настройках сообщества VK также должен быть включен Long Poll API и события входящих сообщений.")
     finally:
-        await db.close()
         await client.close()
+        await db.close()
         print("[VK] Бот остановлен.")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description="VK bot")
+    parser.add_argument("--check", action="store_true", help="Isolated startup check using TEST_DATABASE_URL")
+    asyncio.run(main(check=parser.parse_args().check))

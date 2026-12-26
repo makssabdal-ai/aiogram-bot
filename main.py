@@ -1,6 +1,6 @@
+import argparse
 import asyncio
 from os import getenv
-import sys
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -9,48 +9,50 @@ from dotenv import load_dotenv
 
 from database.db import Database
 from handlers import register_all_handlers
-
-# Загружаем переменные из .env файла
-load_dotenv()
-
-TOKEN = getenv("BOT_TOKEN")
-DATABASE_URL = getenv("DATABASE_URL")
-
-if not TOKEN or not DATABASE_URL:
-    print("Критическая ошибка: Переменные BOT_TOKEN или DATABASE_URL не найдены в .env")
-    sys.exit(1)
+from utils.ci import check_database_url, CHECK_TOKEN
 
 
-async def main():
+async def main(check: bool = False):
+    if check:
+        # Never use the production .env or contact Telegram in a smoke launch.
+        token = CHECK_TOKEN
+        database_url = check_database_url()
+        proxy = None
+    else:
+        load_dotenv()
+        token = getenv("BOT_TOKEN")
+        database_url = getenv("DATABASE_URL")
+        proxy = getenv("BOT_PROXY") or None
+        if not token or not database_url:
+            raise SystemExit("Критическая ошибка: BOT_TOKEN или DATABASE_URL не найдены в .env")
+
     print("[INFO] Запуск бота...")
-
-    # Инициализация базы данных
-    db = Database(DATABASE_URL)
-    print("[DB] Подключение к базе данных...")
-    await db.connect()
-
-    print("[DB] Инициализация таблиц...")
-    await db.init_tables()
-
-    # Инициализация бота и диспетчера
-    bot = Bot(
-        token=TOKEN,
-        session=AiohttpSession(proxy=getenv("BOT_PROXY") or None),
-        default=DefaultBotProperties(parse_mode="HTML")
-    )
-    dp = Dispatcher()
-
-    # Передаем объект базы данных в workflow_data диспетчера,
-    # чтобы иметь к нему доступ во всех хэндлерах через аргументы функций
-    dp["db"] = db
-
-    # Регистрируем все обработчики (роутеры)
-    register_all_handlers(dp)
-
-    print("[INFO] Бот успешно запущен в режиме Polling.")
-
+    db = Database(database_url)
+    bot = None
     try:
-        # Запускаем получение обновлений
+        print("[DB] Подключение к базе данных...")
+        await db.connect()
+        print("[DB] Инициализация таблиц...")
+        await db.init_tables()
+
+        bot = Bot(
+            token=token,
+            session=AiohttpSession(proxy=proxy),
+            default=DefaultBotProperties(parse_mode="HTML")
+        )
+        dp = Dispatcher()
+        dp["db"] = db
+        register_all_handlers(dp)
+
+        if check:
+            update_types = dp.resolve_used_update_types()
+            if not update_types:
+                raise RuntimeError("No Telegram updates registered")
+            print(f"[CHECK] Telegram: PostgreSQL ready, {len(dp.sub_routers)} routers registered.")
+            print("[CHECK] Telegram startup successful (no external API calls).")
+            return
+
+        print("[INFO] Бот успешно запущен в режиме Polling.")
         await dp.start_polling(
             bot,
             allowed_updates=dp.resolve_used_update_types(),
@@ -59,11 +61,13 @@ async def main():
     except KeyboardInterrupt:
         print("Bot stopped by user")
     finally:
-        # Гарантированное закрытие сессий при остановке
+        if bot is not None:
+            await bot.session.close()
         await db.close()
-        await bot.session.close()
         print("[INFO] Бот остановлен.")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description="Telegram bot")
+    parser.add_argument("--check", action="store_true", help="Isolated startup check using TEST_DATABASE_URL")
+    asyncio.run(main(check=parser.parse_args().check))
