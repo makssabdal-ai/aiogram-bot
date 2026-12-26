@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        image: postgres:16
+        image: postgres:18
         env:
           POSTGRES_USER: bot_ci
           POSTGRES_PASSWORD: bot_ci_test
@@ -35,6 +35,13 @@ jobs:
       TEST_DATABASE_URL: postgresql://bot_ci:bot_ci_test@127.0.0.1:5432/bot_ci
       PYTHONUTF8: '1'
     steps:
+      - name: Verify PostgreSQL server version
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          version=$(docker exec "$POSTGRES_CONTAINER" psql -U bot_ci -d bot_ci -Atc 'SHOW server_version;')
+          echo "PostgreSQL server: $version"
+          case "$version" in 18.*) ;; *) exit 1 ;; esac
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -82,7 +89,7 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        image: postgres:16
+        image: postgres:18
         env:
           POSTGRES_USER: bot_ci
           POSTGRES_PASSWORD: bot_ci_test
@@ -98,6 +105,13 @@ jobs:
       TEST_DATABASE_URL: postgresql://bot_ci:bot_ci_test@127.0.0.1:5432/bot_ci
       PYTHONUTF8: '1'
     steps:
+      - name: Verify PostgreSQL server version
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          version=$(docker exec "$POSTGRES_CONTAINER" psql -U bot_ci -d bot_ci -Atc 'SHOW server_version;')
+          echo "PostgreSQL server: $version"
+          case "$version" in 18.*) ;; *) exit 1 ;; esac
       - name: Download the exact CI artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
