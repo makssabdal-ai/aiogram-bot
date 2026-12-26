@@ -1,0 +1,138 @@
+name: CI/CD - Docker
+
+on:
+  push:
+    branches:
+      - docker-practice
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-practice-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BOT_IMAGE: practice-aiogram-bot:sha-${{ github.sha }}
+  COMPOSE_FILE: compose.ci.yml
+
+jobs:
+  build:
+    name: Build Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Docker and Compose versions
+        run: |
+          docker version
+          docker compose version
+      - name: Build application image
+        run: |
+          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$BOT_IMAGE" .
+          docker image ls "$BOT_IMAGE"
+          docker run --rm --network none "$BOT_IMAGE" sh -ec 'test ! -e /app/.env && test "$(id -u)" != 0'
+      - name: Archive exact built image
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          docker image inspect --format '{{.Id}}' "$BOT_IMAGE" | tee dist/image-id.txt
+          docker image save "$BOT_IMAGE" | gzip -1 > dist/bot-image.tar.gz
+          (cd dist && sha256sum bot-image.tar.gz image-id.txt | tee SHA256SUMS)
+      - name: Publish image artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: aiogram-docker-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  test:
+    name: CI - tests in Docker
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: practice-test-${{ github.run_id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Download built image artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: aiogram-docker-${{ github.sha }}
+          path: dist
+      - name: Verify and load Docker image
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          gzip -dc dist/bot-image.tar.gz | docker image load
+          test "$(docker image inspect --format '{{.Id}}' "$BOT_IMAGE")" = "$(cat dist/image-id.txt)"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$BOT_IMAGE")" = "$GITHUB_SHA"
+      - name: Start isolated PostgreSQL
+        run: |
+          docker compose up -d --wait postgres
+          docker compose ps
+      - name: Syntax, unit and PostgreSQL integration tests
+        run: docker compose run --rm --no-deps tests
+      - name: Remove isolated CI containers
+        if: always()
+        run: docker compose down --volumes --remove-orphans
+
+  staging:
+    name: CD - Docker Compose staging
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: practice-staging-${{ github.run_id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Download tested image artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: aiogram-docker-${{ github.sha }}
+          path: dist
+      - name: Verify and load tested image
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          gzip -dc dist/bot-image.tar.gz | docker image load
+          test "$(docker image inspect --format '{{.Id}}' "$BOT_IMAGE")" = "$(cat dist/image-id.txt)"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$BOT_IMAGE")" = "$GITHUB_SHA"
+      - name: Start isolated PostgreSQL
+        run: |
+          docker compose up -d --wait postgres
+          docker compose ps
+      - name: Launch Telegram and VK containers
+        run: docker compose up -d --no-deps telegram vk
+      - name: Wait for startup and verify exit codes
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose wait telegram vk
+          docker compose logs --no-color telegram vk
+          docker compose ps -a
+          for service in telegram vk; do
+            container=$(docker compose ps -a -q "$service")
+            test -n "$container"
+            code=$(docker inspect --format '{{.State.ExitCode}}' "$container")
+            test "$code" = 0
+            echo "$service: container startup successful, exit code $code"
+          done
+      - name: Remove isolated staging containers
+        if: always()
+        run: docker compose down --volumes --remove-orphans

@@ -1,0 +1,14 @@
+.git
+.github
+.env
+.env.*
+.venv
+.venv-broken
+.python-nuget
+.local
+.codex
+.agents
+**/__pycache__
+**/*.pyc
+out
+dist
